@@ -4,6 +4,8 @@ Custom image builder and board configuration for the **Hardkernel ODROID-X2 (Exy
 
 It builds a bootable `armhf` **Debian 12 (Bookworm)** SD/eMMC image (`odroidx2-bookworm-sway.img`) with **Linux 6.12 LTS**, **Sway (Wayland)** desktop, **Embeetle IDE**, **HDMI audio (PipeWire/WirePlumber)**, **USB-Serial drivers**, **VNC**, **mDNS**, and an **eMMC installer**.
 
+![ODROID-X2 Sway + Embeetle IDE Live Desktop](odroidx2_screen.png)
+
 ---
 
 ## Requirements
