@@ -6,12 +6,12 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MKUDOO_DIR="$(cd "$SCRIPT_DIR/../mkudoobuntu" && pwd)"
 
 echo "Building ODROID-X2 Bookworm Sway + Embeetle image..."
-docker run --rm --privileged \
+docker run --rm -i --privileged \
   -v "$SCRIPT_DIR:/work" \
   -v "$MKUDOO_DIR/tools/out:/embeetle-assets:ro" \
   -v odroidx2-linux612:/ksrc \
   -w /work \
-  debian:bookworm bash -c '
+  debian:bookworm bash -s << 'DOCKER_EOF'
     set -euo pipefail
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
@@ -65,15 +65,15 @@ EOF
       openssh-server sudo locales ca-certificates curl wget git p7zip-full dosfstools parted rsync \
       sway swaybg foot bemenu wayvnc xwayland seatd grim \
       alsa-utils pipewire pipewire-alsa pipewire-pulse wireplumber pavucontrol \
-      falkon mc htop neofetch codeblocks geany \
+      falkon firefox-esr thunar mc htop neofetch codeblocks geany arduino tcpdump \
+      dnsmasq ipxe pxelinux syslinux-common nginx vsftpd rpcbind \
       gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib \
       qt6-wayland qt6-qpa-plugins libqt6widgets6 libqt6printsupport6 libqt6svg6 libqt6test6 python3-pip
 
-    # 4. Configure system, user (odroid:odroid), Sway, and Embeetle
+    # 4. Configure system, user (odroid:odroid), Sway, audio, netboot, and Embeetle
     echo "odroidx2" > "$ROOTFS/etc/hostname"
     chroot "$ROOTFS" useradd -U -m -s /bin/bash -G sudo,dialout,video,render,input,audio,adm,plugdev,netdev odroid || true
     chroot "$ROOTFS" bash -c "echo root:odroid | chpasswd; echo odroid:odroid | chpasswd"
-    chroot "$ROOTFS" systemctl enable ssh.service NetworkManager.service seatd.service || true
 
     cp -a /tmp/kout/modules/lib/modules "$ROOTFS/lib/"
     mkdir -p "$ROOTFS/usr/lib/linux-u-boot-odroidx2"
@@ -83,7 +83,280 @@ EOF
     cat > "$ROOTFS/etc/fstab" << "EOF"
 LABEL=rootfs  /      ext4  defaults,noatime  0  1
 LABEL=BOOT    /boot  vfat  defaults          0  2
+LABEL=NETBOOT /srv/netboot ext4 defaults,noatime,nofail,x-systemd.device-timeout=5 0 2
 EOF
+
+    mkdir -p "$ROOTFS/etc/NetworkManager/system-connections"
+    cat > "$ROOTFS/etc/NetworkManager/system-connections/Wired connection 1.nmconnection" << "EOF"
+[connection]
+id=Wired connection 1
+uuid=570ddc5f-e421-3314-94c4-86d743a4bc77
+type=ethernet
+autoconnect-priority=-999
+interface-name=eth0
+
+[ethernet]
+cloned-mac-address=02:4F:44:52:4F:01
+
+[ipv4]
+address1=192.168.8.146/24,192.168.8.1
+dns=192.168.8.1;8.8.8.8;
+method=manual
+
+[ipv6]
+addr-gen-mode=default
+method=auto
+
+[proxy]
+EOF
+    chmod 600 "$ROOTFS/etc/NetworkManager/system-connections/Wired connection 1.nmconnection"
+
+    # Build unfs3 0.11.0 user-space NFSv3 server (/usr/local/sbin/unfsd)
+    git clone --depth 1 --branch unfs3-0.11.0 https://github.com/unfs3/unfs3.git "$ROOTFS/tmp/unfs3"
+    chroot "$ROOTFS" bash -c "
+      set -euo pipefail
+      apt-get install -y -qq --no-install-recommends gcc libc6-dev make flex bison autoconf automake pkg-config libtirpc-dev
+      cd /tmp/unfs3
+      ./bootstrap || autoreconf -fi
+      ./configure --prefix=/usr/local --sbindir=/usr/local/sbin
+      make -j\$(nproc)
+      install -m 755 unfsd /usr/local/sbin/unfsd
+      cd /
+      rm -rf /tmp/unfs3
+      apt-get purge -y -qq gcc libc6-dev make flex bison autoconf automake pkg-config libtirpc-dev
+      apt-get autoremove -y -qq
+    "
+
+    cat > "$ROOTFS/etc/systemd/system/unfs3.service" << "EOF"
+[Unit]
+Description=UNFS3 user-space NFSv3 server
+After=network-online.target rpcbind.service srv-netboot.mount
+Requires=rpcbind.service
+RequiresMountsFor=/srv/netboot/images
+
+[Service]
+ExecStart=/usr/local/sbin/unfsd -d -e /etc/exports
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat > "$ROOTFS/etc/exports" << "EOF"
+/srv/netboot/images 192.168.8.0/24(ro,no_root_squash)
+EOF
+
+    mkdir -p "$ROOTFS/etc/systemd/system/dnsmasq.service.d"
+    cat > "$ROOTFS/etc/systemd/system/dnsmasq.service.d/wait-net.conf" << "EOF"
+[Unit]
+After=network-online.target srv-netboot.mount
+Wants=network-online.target
+RequiresMountsFor=/srv/netboot/tftp
+
+[Service]
+Restart=on-failure
+RestartSec=3
+EOF
+
+    mkdir -p "$ROOTFS/etc/dnsmasq.d"
+    cat > "$ROOTFS/etc/dnsmasq.d/netboot.conf" << "EOF"
+port=0
+interface=eth0
+bind-interfaces
+dhcp-range=192.168.8.100,192.168.8.145,255.255.255.0,12h
+dhcp-option=3,192.168.8.1
+dhcp-option=6,192.168.8.1
+dhcp-vendorclass=set:nb,PXEClient
+dhcp-vendorclass=set:nb,Linux ipconfig
+dhcp-userclass=set:nb,iPXE
+dhcp-ignore=tag:!nb
+enable-tftp
+tftp-root=/srv/netboot/tftp
+log-dhcp
+dhcp-match=set:efi-x86_64,option:client-arch,7
+dhcp-match=set:efi-x86_64,option:client-arch,9
+dhcp-match=set:efi-x86,option:client-arch,6
+dhcp-userclass=set:ipxe,iPXE
+dhcp-boot=tag:!ipxe,tag:!efi-x86_64,pxelinux.0
+dhcp-boot=tag:!ipxe,tag:efi-x86_64,ipxe.efi
+dhcp-boot=tag:ipxe,http://192.168.8.146/tftp/boot.ipxe
+EOF
+
+    cat > "$ROOTFS/etc/nginx/sites-available/netboot" << "EOF"
+server {
+    listen 80 default_server;
+    server_name _;
+    root /srv/netboot;
+    autoindex on;
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}
+EOF
+    rm -f "$ROOTFS/etc/nginx/sites-enabled/default"
+    ln -sf /etc/nginx/sites-available/netboot "$ROOTFS/etc/nginx/sites-enabled/netboot"
+
+    sed -i "s|^#*anonymous_enable=.*|anonymous_enable=YES|" "$ROOTFS/etc/vsftpd.conf"
+    grep -q "^no_anon_password=" "$ROOTFS/etc/vsftpd.conf" || cat >> "$ROOTFS/etc/vsftpd.conf" << "EOF"
+no_anon_password=YES
+anon_root=/srv/netboot
+pasv_min_port=40000
+pasv_max_port=40100
+EOF
+    sed -i "s|^#*write_enable=.*|write_enable=YES|" "$ROOTFS/etc/vsftpd.conf"
+
+    cat > "$ROOTFS/usr/local/sbin/netboot-rebuild-menu" << "EOF"
+#!/bin/sh
+set -eu
+TFTP_DIR="/srv/netboot/tftp"
+IMG_DIR="/srv/netboot/images"
+SERVER_IP=$(ip -4 -o addr show eth0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
+[ -z "$SERVER_IP" ] && SERVER_IP="192.168.8.146"
+
+mkdir -p "$TFTP_DIR/pxelinux.cfg"
+
+cat > "$TFTP_DIR/pxelinux.cfg/default" << EOM
+DEFAULT vesamenu.c32
+PROMPT 0
+TIMEOUT 100
+MENU TITLE ODROID-X2 Network Boot Menu
+
+LABEL local
+  MENU LABEL ^0. Boot from Local Disk
+  LOCALBOOT 0
+EOM
+
+cat > "$TFTP_DIR/boot.ipxe" << EOM
+#!ipxe
+:start
+menu ODROID-X2 Network Boot Menu (UEFI/iPXE)
+item --gap -- Available Images:
+item local 0. Boot from Local Disk
+EOM
+
+i=1
+for meta in "$IMG_DIR"/*/meta.env; do
+  [ -f "$meta" ] || continue
+  . "$meta"
+  cat >> "$TFTP_DIR/pxelinux.cfg/default" << EOM
+
+LABEL $SLUG
+  MENU LABEL ^${i}. $TITLE
+  KERNEL images/${SLUG}/${KERNEL}
+  INITRD images/${SLUG}/${INITRD}
+  APPEND ${APPEND_ARGS}
+EOM
+  cat >> "$TFTP_DIR/boot.ipxe" << EOM
+item ${SLUG} ${i}. ${TITLE}
+EOM
+  i=$((i + 1))
+done
+
+cat >> "$TFTP_DIR/boot.ipxe" << EOM
+item --gap --
+item shell iPXE Shell
+item reboot Reboot
+choose --timeout 10000 --default local target && goto \${target} || goto local
+
+:local
+exit
+
+:shell
+shell
+
+:reboot
+reboot
+EOM
+
+for meta in "$IMG_DIR"/*/meta.env; do
+  [ -f "$meta" ] || continue
+  . "$meta"
+  cat >> "$TFTP_DIR/boot.ipxe" << EOM
+
+:${SLUG}
+kernel http://${SERVER_IP}/tftp/images/${SLUG}/${KERNEL} ${APPEND_ARGS}
+initrd http://${SERVER_IP}/tftp/images/${SLUG}/${INITRD}
+boot || goto start
+EOM
+done
+EOF
+    chmod 755 "$ROOTFS/usr/local/sbin/netboot-rebuild-menu"
+
+    cat > "$ROOTFS/usr/local/sbin/netboot-add-iso" << "EOF"
+#!/bin/sh
+set -eu
+if [ "$#" -lt 3 ]; then
+  echo "Usage: $0 <slug> <title> <iso-path>"
+  exit 1
+fi
+SLUG="$1"
+TITLE="$2"
+ISO="$3"
+SERVER_IP=$(ip -4 -o addr show eth0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
+[ -z "$SERVER_IP" ] && SERVER_IP="192.168.8.146"
+
+OUT_TFTP="/srv/netboot/tftp/images/$SLUG"
+OUT_IMG="/srv/netboot/images/$SLUG"
+mkdir -p "$OUT_TFTP" "$OUT_IMG" /srv/netboot/isos
+
+ISO_NAME=$(basename "$ISO")
+if [ "$(realpath "$ISO")" != "$(realpath "/srv/netboot/isos/$ISO_NAME" 2>/dev/null || echo "")" ]; then
+  ln -sf "$ISO" "/srv/netboot/isos/$ISO_NAME"
+fi
+
+LIST=$(7z l -slt "$ISO" 2>/dev/null || true)
+if echo "$LIST" | grep -q "Path = casper/vmlinuz"; then
+  7z x -y -o"$OUT_IMG" "$ISO" "casper" ".disk" > /dev/null
+  cp -f "$OUT_IMG/casper/vmlinuz" "$OUT_TFTP/vmlinuz"
+  INITRD_FILE=$(ls "$OUT_IMG/casper"/initrd* | head -n1)
+  cp -f "$INITRD_FILE" "$OUT_TFTP/$(basename "$INITRD_FILE")"
+  cat > "$OUT_IMG/meta.env" << EOM
+SLUG="$SLUG"
+TITLE="$TITLE"
+KERNEL="vmlinuz"
+INITRD="$(basename "$INITRD_FILE")"
+APPEND_ARGS="boot=casper netboot=nfs nfsroot=${SERVER_IP}:/srv/netboot/images/${SLUG} ip=dhcp edd=off ---"
+EOM
+elif echo "$LIST" | grep -q "Path = live/vmlinuz"; then
+  7z x -y -o"$OUT_IMG" "$ISO" "live/vmlinuz*" "live/initrd*" "live/filesystem.squashfs" > /dev/null
+  VMLINUZ_FILE=$(ls "$OUT_IMG/live"/vmlinuz* | head -n1)
+  INITRD_FILE=$(ls "$OUT_IMG/live"/initrd* | head -n1)
+  cp -f "$VMLINUZ_FILE" "$OUT_TFTP/$(basename "$VMLINUZ_FILE")"
+  cp -f "$INITRD_FILE" "$OUT_TFTP/$(basename "$INITRD_FILE")"
+  cp -f "$OUT_IMG/live/filesystem.squashfs" "$OUT_IMG/filesystem.squashfs"
+  cat > "$OUT_IMG/meta.env" << EOM
+SLUG="$SLUG"
+TITLE="$TITLE"
+KERNEL="$(basename "$VMLINUZ_FILE")"
+INITRD="$(basename "$INITRD_FILE")"
+APPEND_ARGS="boot=live components fetch=http://${SERVER_IP}/images/${SLUG}/filesystem.squashfs ip=dhcp edd=off"
+EOM
+else
+  echo "Unsupported ISO layout (no casper/vmlinuz or live/vmlinuz)"
+  exit 1
+fi
+
+grep -q "^/srv/netboot/images/${SLUG} " /etc/exports 2>/dev/null || echo "/srv/netboot/images/${SLUG} 192.168.8.0/24(ro,no_root_squash)" >> /etc/exports
+systemctl reload-or-restart unfs3 2>/dev/null || true
+/usr/local/sbin/netboot-rebuild-menu
+echo "Added $SLUG ($TITLE) to netboot menu."
+EOF
+    chmod 755 "$ROOTFS/usr/local/sbin/netboot-add-iso"
+
+    mkdir -p "$ROOTFS/srv/netboot/tftp/pxelinux.cfg" "$ROOTFS/srv/netboot/tftp/images" "$ROOTFS/srv/netboot/images" "$ROOTFS/srv/netboot/isos"
+    chroot "$ROOTFS" bash -c "
+      cp -L /usr/lib/PXELINUX/pxelinux.0 /usr/lib/PXELINUX/lpxelinux.0 \
+        /usr/lib/syslinux/modules/bios/ldlinux.c32 /usr/lib/syslinux/modules/bios/libcom32.c32 \
+        /usr/lib/syslinux/modules/bios/libutil.c32 /usr/lib/syslinux/modules/bios/menu.c32 \
+        /usr/lib/syslinux/modules/bios/vesamenu.c32 \
+        /usr/lib/ipxe/ipxe.pxe /usr/lib/ipxe/undionly.kpxe /usr/lib/ipxe/ipxe.efi /usr/lib/ipxe/snponly.efi \
+        /srv/netboot/tftp/
+      /usr/local/sbin/netboot-rebuild-menu
+      systemctl enable ssh.service NetworkManager.service NetworkManager-wait-online.service \
+        seatd.service avahi-daemon.service rpcbind.service unfs3.service dnsmasq.service \
+        nginx.service vsftpd.service || true
+    "
 
     cat > "$ROOTFS/usr/local/sbin/install-to-emmc" << "EOF"
 #!/bin/bash
@@ -136,7 +409,7 @@ mkdir -p "$MNT/boot"
 mount "${TARGET}p1" "$MNT/boot"
 
 echo "Copying rootfs to eMMC (this may take a few minutes)..."
-rsync -aAXH --exclude='/dev/*' --exclude='/proc/*' --exclude='/sys/*' --exclude='/tmp/*' --exclude='/run/*' --exclude='/mnt/*' --exclude='/media/*' / "$MNT/"
+rsync -aAXH --exclude='/dev/*' --exclude='/proc/*' --exclude='/sys/*' --exclude='/tmp/*' --exclude='/run/*' --exclude='/mnt/*' --exclude='/media/*' --exclude='/srv/netboot/*' / "$MNT/"
 cp -a /boot/* "$MNT/boot/"
 sed -i "s|/dev/mmcblk2p2|/dev/mmcblk0p2|g; s|/dev/mmcblk2p1|/dev/mmcblk0p1|g; s|LABEL=rootfs|/dev/mmcblk0p2|g; s|LABEL=BOOT|/dev/mmcblk0p1|g" "$MNT/etc/fstab"
 sed -i "s|/dev/mmcblk2p2|/dev/mmcblk0p2|g; s|LABEL=rootfs|/dev/mmcblk0p2|g" "$MNT/boot/extlinux/extlinux.conf"
@@ -474,4 +747,4 @@ EOF
     mkimage -A arm -O linux -T script -C none -n "odroidx2 boot" -d /tmp/sd/boot/boot.cmd /tmp/sd/boot/boot.scr
     sync
     echo "SUCCESS: $IMG"
-  '
+DOCKER_EOF

@@ -75,7 +75,14 @@ It builds a bootable `armhf` **Debian 12 (Bookworm)** SD/eMMC image (`odroidx2-b
   - Python 3.12 runtime in `/opt/python3.12` (+ `pieces_os_client`).
   - Embeetle (`udooneo` branch) installed to `/home/odroid/embeetle` with Source Analyzer in `sys/` and symlinks for `7za`, `diff`, `diff3`, `ssh`.
   - Wrapper `/usr/local/bin/embeetle` (`QT_QPA_PLATFORM=xcb`, `QT_XCB_GL_INTEGRATION=none`) + desktop entries (`embeetle.desktop`, `mc-foot.desktop`).
-  - Installed packages: `gcc-arm-none-eabi`, `libnewlib-arm-none-eabi`, `libstdc++-arm-none-eabi-newlib`, `qt6-wayland`, `qt6-qpa-plugins`, `libqt6widgets6`, `libqt6printsupport6`, `libqt6svg6`, `libqt6test6`, `codeblocks`, `geany`, `falkon`, `mc`, `htop`, `neofetch`, `p7zip-full`.
+  - Installed packages: `gcc-arm-none-eabi`, `libnewlib-arm-none-eabi`, `libstdc++-arm-none-eabi-newlib`, `arduino`, `qt6-wayland`, `qt6-qpa-plugins`, `libqt6widgets6`, `libqt6printsupport6`, `libqt6svg6`, `libqt6test6`, `codeblocks`, `geany`, `falkon`, `firefox-esr`, `thunar`, `mc`, `htop`, `neofetch`, `tcpdump`, `p7zip-full`.
+- **Static Networking & PXE / iPXE / HTTP / FTP / NFS Netboot Server:**
+  - NetworkManager profile (`/etc/NetworkManager/system-connections/Wired connection 1.nmconnection`) pins `eth0` MAC to `02:4F:44:52:4F:01` with static IP `192.168.8.146/24` (gateway `192.168.8.1`).
+  - `/etc/fstab` mounts `LABEL=NETBOOT` at `/srv/netboot` (`nofail`, `x-systemd.device-timeout=5`).
+  - `dnsmasq` (`/etc/dnsmasq.d/netboot.conf` + `wait-net.conf` systemd drop-in): proxy/PXE-filtered DHCP (`PXEClient`, `Linux ipconfig`, `iPXE`) and TFTP serving `pxelinux.0`, `ipxe.efi`, and `/srv/netboot/tftp/boot.ipxe`.
+  - `nginx` (`/etc/nginx/sites-available/netboot`) and anonymous `vsftpd` (`/etc/vsftpd.conf`) serving `/srv/netboot` over HTTP (port `80`) and FTP (passive ports `40000-40100`).
+  - User-space NFSv3 server `unfs3` `0.11.0` compiled to `/usr/local/sbin/unfsd` (`unfs3.service`, `/etc/exports`, `rpcbind`).
+  - Helper scripts `/usr/local/sbin/netboot-add-iso` and `/usr/local/sbin/netboot-rebuild-menu` to register live ISOs (`casper` or `live`) and regenerate BIOS PXELINUX + UEFI iPXE boot menus.
 
 ---
 
@@ -116,6 +123,8 @@ Power off, remove the SD card (and SD-boot jumper if fitted), and power back on 
 | Default User / Password | `odroid` / `odroid` |
 | Root Password | `odroid` |
 | Hostname / mDNS | `odroidx2` / `odroidx2.local` |
+| Static LAN IP (`eth0`) | `192.168.8.146/24` (MAC `02:4F:44:52:4F:01`) |
+| Netboot Storage / Services | `/srv/netboot` (TFTP, HTTP `:80`, FTP `:21`, NFSv3 `unfsd`) |
 | VNC Server | `wayvnc` on `0.0.0.0:5900` |
 | Serial Console | `ttySAC1`, `115200 8N1` |
 
